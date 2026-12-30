@@ -134,7 +134,7 @@ def get_customer_conversation_id(sender, client):
 
             conversation = client.conversations.create()
             memory[sender] = conversation.id
-            content = json.dumps(memory, indent=2, sort_keys=True) + "\\n"
+            content = json.dumps(memory, indent=2, sort_keys=True) + "\n"
             payload = {
                 "message": f"Save conversation mapping for customer {sender}",
                 "content": base64.b64encode(content.encode("utf-8")).decode("ascii"),
