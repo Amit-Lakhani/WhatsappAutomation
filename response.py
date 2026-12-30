@@ -1,4 +1,7 @@
+import base64
 import hashlib
+import json
+import threading
 import hmac
 import logging
 import os
@@ -85,11 +88,78 @@ def log_incoming_message(message):
     return content
 
 
+
+# --------------------------------------------------
+# GITHUB-BASED CUSTOMER CONVERSATION MEMORY
+# --------------------------------------------------
+
+_memory_lock = threading.Lock()
+
+
+def get_customer_conversation_id(sender, client):
+    token = os.getenv("GITHUB_TOKEN")
+    if not token:
+        raise ValueError("GITHUB_TOKEN is not configured")
+
+    repository = os.getenv("GITHUB_REPOSITORY", "Amit-Lakhani/WhatsappAutomation")
+    branch = os.getenv("GITHUB_BRANCH", "main")
+    memory_file = os.getenv("GITHUB_MEMORY_FILE", "memory.json")
+    url = f"https://api.github.com/repos/{repository}/contents/{memory_file}"
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28"
+    }
+
+    # Serialize first-time customer creation within this process.
+    with _memory_lock:
+        for attempt in range(5):
+            response = requests.get(
+                url, headers=headers, params={"ref": branch}, timeout=15
+            )
+            if response.status_code == 404:
+                memory, file_sha = {}, None
+            else:
+                response.raise_for_status()
+                file_data = response.json()
+                memory = json.loads(
+                    base64.b64decode(file_data["content"]).decode("utf-8")
+                )
+                if not isinstance(memory, dict):
+                    raise ValueError("memory.json must contain a JSON object")
+                file_sha = file_data["sha"]
+
+            if memory.get(sender):
+                return memory[sender]
+
+            conversation = client.conversations.create()
+            memory[sender] = conversation.id
+            content = json.dumps(memory, indent=2, sort_keys=True) + "\\n"
+            payload = {
+                "message": f"Save conversation mapping for customer {sender}",
+                "content": base64.b64encode(content.encode("utf-8")).decode("ascii"),
+                "branch": branch
+            }
+            if file_sha:
+                payload["sha"] = file_sha
+
+            saved = requests.put(url, headers=headers, json=payload, timeout=15)
+            if saved.status_code in (200, 201):
+                logger.info("Saved new customer conversation mapping in GitHub")
+                return conversation.id
+            if saved.status_code in (409, 422):
+                logger.warning("GitHub memory conflict; retrying (%s/5)", attempt + 1)
+                continue
+            saved.raise_for_status()
+
+        raise RuntimeError("Could not save customer memory after 5 attempts")
+
+
 # --------------------------------------------------
 # 4. GENERATE AI RESPONSE USING OPENAI
 # --------------------------------------------------
 
-def generate_ai_reply(customer_message):
+def generate_ai_reply(customer_message, sender):
 
     api_key = os.getenv("OPENAI_API_KEY")
 
@@ -104,10 +174,13 @@ def generate_ai_reply(customer_message):
         max_retries=1
     )
 
-    logger.info("Sending customer message to OpenAI")
+    conversation_id = get_customer_conversation_id(sender, client)
+
+    logger.info("Sending customer message to OpenAI with conversation memory")
 
     response = client.responses.create(
         model=model,
+        conversation=conversation_id,
 
         instructions=(
             "You are a helpful WhatsApp AI assistant. "
@@ -270,7 +343,7 @@ def process_webhook_event(payload):
                             continue
 
                         # Generate AI response
-                        ai_reply = generate_ai_reply(customer_message)
+                        ai_reply = generate_ai_reply(customer_message, sender)
 
                         # Send response to customer
                         send_whatsapp_message(
