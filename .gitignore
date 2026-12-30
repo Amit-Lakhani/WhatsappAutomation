@@ -4,3 +4,12 @@ __pycache__/
 .venv/
 venv/
 .DS_Store
+
+# Local environment files and credentials
+.env
+.env.*
+!.env.example
+*.pem
+*service-account*.json
+*service_account*.json
+*credentials*.json
